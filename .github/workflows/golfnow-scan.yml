@@ -24,12 +24,14 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install httpx supabase python-dateutil python-dotenv pydantic-settings
+          pip install httpx supabase python-dateutil python-dotenv pydantic-settings asyncpg
 
       - name: Run GolfNow Scan
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          USE_DIRECT_PG: "true"
+          SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
         run: |
           python backend/scripts/scan_golfnow_job.py
 

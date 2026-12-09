@@ -214,6 +214,37 @@ async def fetch_active_alerts_with_courses_pg(pool: asyncpg.Pool) -> list[dict]:
     return out
 
 
+async def fetch_active_golfnow_alerts_with_courses_pg(pool: asyncpg.Pool) -> list[dict]:
+    """Mirrors scripts/scan_golfnow_job.py's get_active_golfnow_targets query:
+    same inner join as fetch_active_alerts_with_courses_pg, but with the
+    provider filter pushed server-side (`c.provider = 'GolfNow'`) rather than
+    filtered in Python, matching `.eq("courses.provider", "GolfNow")`."""
+    cutoff = datetime.now(timezone.utc) - timedelta(days=1)
+    rows = await pool.fetch(
+        """
+        select a.date_from, a.date_to,
+               c.id as c_id, c.name as c_name, c.provider as c_provider, c.time_zone as c_time_zone
+        from alerts a
+        join courses c on c.id = a.course_id
+        where a.active = true and a.date_to >= $1 and c.provider = 'GolfNow'
+        """,
+        cutoff,
+    )
+    out = []
+    for r in rows:
+        out.append({
+            "date_from": r["date_from"].isoformat() if isinstance(r["date_from"], datetime) else r["date_from"],
+            "date_to": r["date_to"].isoformat() if isinstance(r["date_to"], datetime) else r["date_to"],
+            "courses": {
+                "id": r["c_id"],
+                "name": r["c_name"],
+                "provider": r["c_provider"],
+                "time_zone": r["c_time_zone"],
+            },
+        })
+    return out
+
+
 # ---------------------------------------------------------------------------
 # alert_service._load_active_alerts_for_engine
 # ---------------------------------------------------------------------------

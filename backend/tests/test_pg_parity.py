@@ -18,6 +18,7 @@ from app.config import settings
 from app.db import create_supabase
 from app.pg_queries import (
     fetch_active_alerts_with_courses_pg,
+    fetch_active_golfnow_alerts_with_courses_pg,
     get_provider_config_rows_pg,
     get_all_tiers_pg,
 )
@@ -74,6 +75,30 @@ async def test_active_alerts_with_courses_matches_rest(pool, supabase):
 
     # Compare as sets of (course id, date_from) — course payload shape and
     # date_from format are the parts the migration could get wrong.
+    rest_keys = {(r["courses"]["id"], r["date_from"]) for r in rest_data}
+    pg_keys = {(r["courses"]["id"], r["date_from"]) for r in pg_data}
+    assert rest_keys == pg_keys
+
+
+async def test_golfnow_alerts_with_courses_matches_rest(pool, supabase):
+    """Mirrors scripts/scan_golfnow_job.py's get_active_golfnow_targets,
+    which pushes the provider filter server-side (unlike the shared
+    alert_targets helper the other 8 providers use)."""
+    from datetime import datetime, timedelta, timezone
+
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    rest_res = await (
+        supabase.table("alerts")
+        .select("date_from, date_to, courses!alerts_course_id_fkey!inner(id, name, provider, time_zone)")
+        .eq("active", True)
+        .eq("courses.provider", "GolfNow")
+        .gte("date_to", cutoff)
+        .execute()
+    )
+    rest_data = rest_res.data or []
+
+    pg_data = await fetch_active_golfnow_alerts_with_courses_pg(pool)
+
     rest_keys = {(r["courses"]["id"], r["date_from"]) for r in rest_data}
     pg_keys = {(r["courses"]["id"], r["date_from"]) for r in pg_data}
     assert rest_keys == pg_keys
