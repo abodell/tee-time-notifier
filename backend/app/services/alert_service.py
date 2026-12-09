@@ -7,6 +7,23 @@ from app.services.push_service import send_push_notification
 from app.config import settings
 from app.services.membership_service import get_all_tiers_map, resolve_effective_tier_id
 from app.services import scan_cache
+from app.pg import get_pool
+from app.pg_queries import (
+    load_active_alerts_for_engine_pg,
+    fetch_availability_for_group_pg,
+    existing_notifications_pg,
+    insert_notifications_pg,
+    course_names_pg,
+    push_tokens_pg,
+    uncounted_alerts_pg,
+    get_lifetime_alerts_created_pg,
+    set_lifetime_alerts_created_pg,
+    mark_alerts_counted_pg,
+    expired_recurring_alerts_pg,
+    update_alert_rollover_pg,
+    get_all_tiers_pg,
+)
+from app.pg_verify import compare as pg_compare
 
 
 async def count_lifetime_alerts():
@@ -19,18 +36,40 @@ async def count_lifetime_alerts():
     lifetime_alerts_created, so the read-then-write per user below can't race.
     """
     supabase = await create_supabase()
-    cutoff = (
-        datetime.now(timezone.utc) - timedelta(hours=settings.FREE_LIFETIME_ALERT_GRACE_HOURS)
-    ).isoformat()
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=settings.FREE_LIFETIME_ALERT_GRACE_HOURS)
 
+    if settings.USE_DIRECT_PG:
+        pool = get_pool()
+        rows = await uncounted_alerts_pg(pool, cutoff)
+        if not rows:
+            return
+        alert_ids_by_user = defaultdict(list)
+        for row in rows:
+            alert_ids_by_user[row["user_id"]].append(row["id"])
+        for user_id, alert_ids in alert_ids_by_user.items():
+            current = await get_lifetime_alerts_created_pg(pool, user_id)
+            await set_lifetime_alerts_created_pg(pool, user_id, current + len(alert_ids))
+            await mark_alerts_counted_pg(pool, alert_ids)
+        print(f"[LifetimeAlerts] Counted {len(rows)} alert(s) across {len(alert_ids_by_user)} user(s).")
+        return
+
+    cutoff_iso = cutoff.isoformat()
     res = await (
         supabase.table("alerts")
         .select("id, user_id")
         .eq("counted_toward_lifetime", False)
-        .lte("created_at", cutoff)
+        .lte("created_at", cutoff_iso)
         .execute()
     )
     rows = res.data or []
+
+    if settings.PG_SHADOW_VERIFY:
+        try:
+            pg_rows = await uncounted_alerts_pg(get_pool(), cutoff)
+            pg_compare("uncounted_alerts", rows, pg_rows)
+        except Exception as e:
+            print(f"[PGVerify] uncounted_alerts shadow call failed: {e}")
+
     if not rows:
         return
 
@@ -68,16 +107,26 @@ async def rollover_recurring_alerts(supabase, now: datetime):
     Find active recurring alerts that have expired, and roll them forward 7 days.
     """
     try:
-        res = await (
-            supabase.table("alerts")
-            .select("id, date_from, date_to, start_time, end_time, courses!alerts_course_id_fkey(time_zone)")
-            .eq("active", True)
-            .eq("is_recurring", True)
-            .lt("end_time", now.isoformat())
-            .execute()
-        )
-        
-        expired_alerts = res.data or []
+        if settings.USE_DIRECT_PG:
+            expired_alerts = await expired_recurring_alerts_pg(get_pool(), now)
+        else:
+            res = await (
+                supabase.table("alerts")
+                .select("id, date_from, date_to, start_time, end_time, courses!alerts_course_id_fkey(time_zone)")
+                .eq("active", True)
+                .eq("is_recurring", True)
+                .lt("end_time", now.isoformat())
+                .execute()
+            )
+            expired_alerts = res.data or []
+
+            if settings.PG_SHADOW_VERIFY:
+                try:
+                    pg_rows = await expired_recurring_alerts_pg(get_pool(), now)
+                    pg_compare("expired_recurring_alerts", expired_alerts, pg_rows)
+                except Exception as e:
+                    print(f"[PGVerify] expired_recurring_alerts shadow call failed: {e}")
+
         for alert in expired_alerts:
             tz_str = alert.get("courses", {}).get("time_zone", "UTC")
             tz = zoneinfo.ZoneInfo(tz_str)
@@ -106,17 +155,20 @@ async def rollover_recurring_alerts(supabase, now: datetime):
             new_start = add_7_days_local(alert["start_time"])
             new_end = add_7_days_local(alert["end_time"])
             
-            await (
-                supabase.table("alerts")
-                .update({
-                    "date_from": new_date_from,
-                    "date_to": new_date_to,
-                    "start_time": new_start,
-                    "end_time": new_end
-                })
-                .eq("id", alert["id"])
-                .execute()
-            )
+            if settings.USE_DIRECT_PG:
+                await update_alert_rollover_pg(get_pool(), alert["id"], new_date_from, new_date_to, new_start, new_end)
+            else:
+                await (
+                    supabase.table("alerts")
+                    .update({
+                        "date_from": new_date_from,
+                        "date_to": new_date_to,
+                        "start_time": new_start,
+                        "end_time": new_end
+                    })
+                    .eq("id", alert["id"])
+                    .execute()
+                )
             print(f"[AlertRollover] Rolled over recurring alert {alert['id']} to next week.")
     except Exception as e:
         print(f"[AlertRollover] Error during recurring alert rollover: {e}")
@@ -139,6 +191,10 @@ def _matches_alert(row, start_dt, end_dt, players):
 
 async def _fetch_availability_for_group(supabase, course_id, holes, min_start, max_end):
     """ One availability fetch shared by every alert on the same (course_id, holes). """
+    if settings.USE_DIRECT_PG:
+        data = await fetch_availability_for_group_pg(get_pool(), course_id, holes, min_start, max_end)
+        return (course_id, holes), data
+
     res = await (
         supabase.table("availability")
         .select("id, course_id, tee_time, holes, spots_available")
@@ -149,7 +205,16 @@ async def _fetch_availability_for_group(supabase, course_id, holes, min_start, m
         .lte("tee_time", max_end.isoformat())
         .execute()
     )
-    return (course_id, holes), res.data or []
+    data = res.data or []
+
+    if settings.PG_SHADOW_VERIFY:
+        try:
+            pg_data = await fetch_availability_for_group_pg(get_pool(), course_id, holes, min_start, max_end)
+            pg_compare(f"fetch_availability_for_group[{course_id},{holes}]", data, pg_data)
+        except Exception as e:
+            print(f"[PGVerify] fetch_availability_for_group shadow call failed: {e}")
+
+    return (course_id, holes), data
 
 
 async def process_single_alert(supabase, alert, now, summaries, rows=None):
@@ -180,16 +245,29 @@ async def process_single_alert(supabase, alert, now, summaries, rows=None):
     # One query to fetch every existing notification for this alert's candidate
     # tee times, instead of one query per tee time.
     availability_ids = [t["id"] for t in tee_times]
-    existing_res = await (
-        supabase.table("alert_notifications")
-        .select("availability_id, spots_available, sent_at")
-        .eq("alert_id", alert_id)
-        .in_("availability_id", availability_ids)
-        .order("sent_at", desc=True)
-        .execute()
-    )
+
+    if settings.USE_DIRECT_PG:
+        existing_rows = await existing_notifications_pg(get_pool(), alert_id, availability_ids)
+    else:
+        existing_res = await (
+            supabase.table("alert_notifications")
+            .select("availability_id, spots_available, sent_at")
+            .eq("alert_id", alert_id)
+            .in_("availability_id", availability_ids)
+            .order("sent_at", desc=True)
+            .execute()
+        )
+        existing_rows = existing_res.data or []
+
+        if settings.PG_SHADOW_VERIFY:
+            try:
+                pg_rows = await existing_notifications_pg(get_pool(), alert_id, availability_ids)
+                pg_compare(f"existing_notifications[{alert_id}]", existing_rows, pg_rows)
+            except Exception as e:
+                print(f"[PGVerify] existing_notifications shadow call failed: {e}")
+
     latest_by_availability_id = {}
-    for row in existing_res.data or []:
+    for row in existing_rows:
         aid = row["availability_id"]
         if aid not in latest_by_availability_id:  # first hit is latest (desc order)
             latest_by_availability_id[aid] = row.get("spots_available")
@@ -217,8 +295,13 @@ async def process_single_alert(supabase, alert, now, summaries, rows=None):
         new_ids.append(tee["id"])
 
     if inserts:
-        # One bulk insert instead of one insert per tee time.
-        await supabase.table("alert_notifications").insert(inserts).execute()
+        # One bulk insert instead of one insert per tee time. Never dual-run
+        # during shadow mode — this is a real write that drives push sends,
+        # so it only ever executes on exactly one path.
+        if settings.USE_DIRECT_PG:
+            await insert_notifications_pg(get_pool(), inserts)
+        else:
+            await supabase.table("alert_notifications").insert(inserts).execute()
 
     if new_ids:
         summaries[alert_id] = {
@@ -237,6 +320,9 @@ async def _load_active_alerts_for_engine(supabase, start_time):
     """
     await rollover_recurring_alerts(supabase, start_time)
 
+    if settings.USE_DIRECT_PG:
+        return await load_active_alerts_for_engine_pg(get_pool(), start_time)
+
     cutoff = (start_time - timedelta(days=1)).isoformat()
     query = (
         supabase.table("alerts")
@@ -254,7 +340,16 @@ async def _load_active_alerts_for_engine(supabase, start_time):
     )
 
     query_execute = await query.execute()
-    return query_execute.data or []
+    data = query_execute.data or []
+
+    if settings.PG_SHADOW_VERIFY:
+        try:
+            pg_data = await load_active_alerts_for_engine_pg(get_pool(), start_time)
+            pg_compare("load_active_alerts_for_engine", data, pg_data)
+        except Exception as e:
+            print(f"[PGVerify] load_active_alerts_for_engine shadow call failed: {e}")
+
+    return data
 
 
 async def run_alert_engine(tier_id: int | None = None):
@@ -274,7 +369,19 @@ async def run_alert_engine(tier_id: int | None = None):
         # A user on a temporary bonus grant (Weekend Pass, referral reward)
         # should get scanned at the bonus tier's frequency for as long as
         # it's active, not their real (slower) base tier.
-        tiers_by_id = await get_all_tiers_map(supabase)
+        #
+        # get_all_tiers_map itself is shared with user-facing routes (left on
+        # REST, out of scope), so branch here rather than inside it.
+        if settings.USE_DIRECT_PG:
+            tiers_by_id = {t["id"]: t for t in await get_all_tiers_pg(get_pool())}
+        else:
+            tiers_by_id = await get_all_tiers_map(supabase)
+            if settings.PG_SHADOW_VERIFY:
+                try:
+                    pg_tiers = {t["id"]: t for t in await get_all_tiers_pg(get_pool())}
+                    pg_compare("get_all_tiers", tiers_by_id, pg_tiers)
+                except Exception as e:
+                    print(f"[PGVerify] get_all_tiers shadow call failed: {e}")
 
         def effective_tier_for(alert):
             prof = alert.get("user_profiles") or {}
@@ -332,11 +439,24 @@ async def run_alert_engine(tier_id: int | None = None):
         course_ids = list({info["course_id"] for info in summaries.values()})
         user_ids = list({info["user_id"] for info in summaries.values()})
 
-        courses_res = await supabase.table("courses").select("id, name").in_("id", course_ids).execute()
-        course_names = {c["id"]: c["name"] for c in (courses_res.data or [])}
+        if settings.USE_DIRECT_PG:
+            pool = get_pool()
+            course_names = await course_names_pg(pool, course_ids)
+            push_tokens = await push_tokens_pg(pool, user_ids)
+        else:
+            courses_res = await supabase.table("courses").select("id, name").in_("id", course_ids).execute()
+            course_names = {c["id"]: c["name"] for c in (courses_res.data or [])}
 
-        tokens_res = await supabase.table("user_profiles").select("id, expo_push_token").in_("id", user_ids).execute()
-        push_tokens = {u["id"]: u.get("expo_push_token") for u in (tokens_res.data or [])}
+            tokens_res = await supabase.table("user_profiles").select("id, expo_push_token").in_("id", user_ids).execute()
+            push_tokens = {u["id"]: u.get("expo_push_token") for u in (tokens_res.data or [])}
+
+            if settings.PG_SHADOW_VERIFY:
+                try:
+                    pool = get_pool()
+                    pg_compare("course_names", course_names, await course_names_pg(pool, course_ids))
+                    pg_compare("push_tokens", push_tokens, await push_tokens_pg(pool, user_ids))
+                except Exception as e:
+                    print(f"[PGVerify] course_names/push_tokens shadow call failed: {e}")
 
         notif_tasks = [
             send_summary_notification(alert_id, info, start_time, course_names, push_tokens)

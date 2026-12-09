@@ -10,10 +10,17 @@ by name in Python instead.
 """
 from datetime import datetime, timezone, timedelta
 
+from app.config import settings
+from app.pg import get_pool
+from app.pg_queries import fetch_active_alerts_with_courses_pg
+from app.pg_verify import compare as pg_compare
 from app.services import scan_cache
 
 
 async def _fetch_active_alerts_with_courses(supabase):
+    if settings.USE_DIRECT_PG:
+        return await fetch_active_alerts_with_courses_pg(get_pool())
+
     cutoff = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
     res = await (
         supabase.table("alerts")
@@ -22,7 +29,16 @@ async def _fetch_active_alerts_with_courses(supabase):
         .gte("date_to", cutoff)
         .execute()
     )
-    return res.data or []
+    data = res.data or []
+
+    if settings.PG_SHADOW_VERIFY:
+        try:
+            pg_data = await fetch_active_alerts_with_courses_pg(get_pool())
+            pg_compare("get_active_alerts_with_courses", data, pg_data)
+        except Exception as e:
+            print(f"[PGVerify] get_active_alerts_with_courses shadow call failed: {e}")
+
+    return data
 
 
 async def get_active_alerts_with_courses(supabase) -> list[dict]:

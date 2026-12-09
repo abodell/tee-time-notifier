@@ -13,6 +13,9 @@ from app.services.alert_service import run_alert_engine, count_lifetime_alerts
 from app.services.membership_service import expire_bonus_access
 from app.db import create_supabase
 from app.config import settings
+from app.pg import get_pool
+from app.pg_queries import expire_bonus_access_pg, expired_bonus_profile_ids_pg
+from app.pg_verify import compare as pg_compare
 
 async def scan_foreup_job():
     """
@@ -199,8 +202,27 @@ async def expire_bonus_access_job():
     no need for tighter precision than that.
     """
     try:
-        supabase = await create_supabase()
-        cleared = await expire_bonus_access(supabase)
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc)
+
+        if settings.USE_DIRECT_PG:
+            cleared = await expire_bonus_access_pg(get_pool(), now)
+        else:
+            pg_candidate_ids = None
+            if settings.PG_SHADOW_VERIFY:
+                # Snapshot BEFORE the REST update runs — same reasoning as
+                # the prune_stale shadow check.
+                try:
+                    pg_candidate_ids = await expired_bonus_profile_ids_pg(get_pool(), now)
+                except Exception as e:
+                    print(f"[PGVerify] expire_bonus_access dry-run failed: {e}")
+
+            supabase = await create_supabase()
+            cleared = await expire_bonus_access(supabase)
+
+            if settings.PG_SHADOW_VERIFY and pg_candidate_ids is not None:
+                pg_compare("expire_bonus_access", cleared, len(pg_candidate_ids))
+
         if cleared:
             print(f"[Scheduler] Cleared expired bonus access for {cleared} user(s)")
     except Exception as e:

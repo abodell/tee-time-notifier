@@ -6,11 +6,19 @@ from datetime import datetime, timezone, timedelta
 from dateutil import tz
 from urllib.parse import urlencode
 
+from app.config import settings
 from app.db import create_supabase
 from app.models.tee_time import TeeTime
 from app.services import config_cache
 from app.services.availability_sync import prune_stale
 from app.services.alert_targets import get_active_alerts_with_courses
+from app.pg import get_pool
+from app.pg_queries import (
+    get_provider_config_rows_pg,
+    upsert_availability_pg,
+    upsert_provider_config_value_pg,
+)
+from app.pg_verify import compare as pg_compare
 
 _CHRONO_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -50,13 +58,21 @@ async def get_provider_configs(supabase, course_id: int) -> dict:
     if cached is not None:
         return cached
 
-    res = await (
-        supabase.table("provider_configs")
-        .select("key", "value")
-        .eq("course_id", course_id)
-        .execute()
-    )
-    cfg = {r['key']: r['value'] for r in res.data or []}
+    if settings.USE_DIRECT_PG:
+        cfg = await get_provider_config_rows_pg(get_pool(), course_id)
+    else:
+        res = await (
+            supabase.table("provider_configs")
+            .select("key", "value")
+            .eq("course_id", course_id)
+            .execute()
+        )
+        cfg = {r['key']: r['value'] for r in res.data or []}
+        if settings.PG_SHADOW_VERIFY:
+            try:
+                pg_compare(f"provider_configs[{course_id}]", cfg, await get_provider_config_rows_pg(get_pool(), course_id))
+            except Exception as e:
+                print(f"[PGVerify] provider_configs shadow call failed for course {course_id}: {e}")
     config_cache.set(course_id, cfg)
     return cfg
 
@@ -115,27 +131,30 @@ async def _get_or_discover_course_uuid(
             return None
 
         # Step 3: cache for future runs (update existing row or insert new one)
-        existing = await (
-            supabase.table("provider_configs")
-            .select("id")
-            .eq("course_id", course_db_id)
-            .eq("key", "course_uuid")
-            .execute()
-        )
-        if existing.data:
-            await (
+        if settings.USE_DIRECT_PG:
+            await upsert_provider_config_value_pg(get_pool(), course_db_id, "course_uuid", course_uuid, "ChronoGolf")
+        else:
+            existing = await (
                 supabase.table("provider_configs")
-                .update({"value": course_uuid})
+                .select("id")
                 .eq("course_id", course_db_id)
                 .eq("key", "course_uuid")
                 .execute()
             )
-        else:
-            await (
-                supabase.table("provider_configs")
-                .insert({"course_id": course_db_id, "key": "course_uuid", "value": course_uuid, "provider": "ChronoGolf"})
-                .execute()
-            )
+            if existing.data:
+                await (
+                    supabase.table("provider_configs")
+                    .update({"value": course_uuid})
+                    .eq("course_id", course_db_id)
+                    .eq("key", "course_uuid")
+                    .execute()
+                )
+            else:
+                await (
+                    supabase.table("provider_configs")
+                    .insert({"course_id": course_db_id, "key": "course_uuid", "value": course_uuid, "provider": "ChronoGolf"})
+                    .execute()
+                )
         config_cache.update_key(course_db_id, "course_uuid", course_uuid)
         print(f"[ChronoGolf] Discovered and cached course UUID {course_uuid} for course_db_id={course_db_id}")
         return course_uuid
@@ -303,7 +322,15 @@ async def normalize_and_store(course, raw_data, date_str: str, is_v2: bool = Fal
             if key not in unique_map or t.price < unique_map[key].price:
                 unique_map[key] = t
         payload = [t.to_dict() for t in unique_map.values()]
-        await supabase.table("availability").upsert(payload, on_conflict="course_id, tee_time, holes", returning="minimal").execute()
+        if settings.USE_DIRECT_PG:
+            await upsert_availability_pg(get_pool(), payload)
+        else:
+            await supabase.table("availability").upsert(payload, on_conflict="course_id, tee_time, holes", returning="minimal").execute()
+            if settings.PG_SHADOW_VERIFY:
+                try:
+                    await upsert_availability_pg(get_pool(), payload)
+                except Exception as e:
+                    print(f"[PGVerify] upsert_availability shadow call failed for course {course['id']}: {e}")
 
     num_available = len([t for t in tee_times if t.available])
     api_ver = "v2" if is_v2 else "v1"
