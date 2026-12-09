@@ -17,6 +17,9 @@ from .jobs import (
 )
 from app.db import create_supabase
 from app.config import settings
+from app.pg import get_pool
+from app.pg_queries import get_all_tiers_pg
+from app.pg_verify import compare as pg_compare
 
 async def start_scheduler(app: FastAPI):
     """
@@ -33,8 +36,16 @@ async def start_scheduler(app: FastAPI):
 
     scheduler = AsyncIOScheduler()
 
-    query = await supabase.table("membership_tiers").select("*").execute() or []
-    tiers = query.data
+    if settings.USE_DIRECT_PG:
+        tiers = await get_all_tiers_pg(get_pool())
+    else:
+        query = await supabase.table("membership_tiers").select("*").execute() or []
+        tiers = query.data
+        if settings.PG_SHADOW_VERIFY:
+            try:
+                pg_compare("get_all_tiers[startup]", tiers, await get_all_tiers_pg(get_pool()))
+            except Exception as e:
+                print(f"[PGVerify] get_all_tiers[startup] shadow call failed: {e}")
 
     from datetime import datetime, timedelta
 

@@ -19,11 +19,15 @@ from bs4 import BeautifulSoup
 from curl_cffi.requests import AsyncSession
 from dateutil import tz
 
+from app.config import settings
 from app.db import create_supabase
 from app.models.tee_time import TeeTime
 from app.services import config_cache
 from app.services.availability_sync import prune_stale
 from app.services.alert_targets import get_active_alerts_with_courses
+from app.pg import get_pool
+from app.pg_queries import get_provider_config_rows_pg, upsert_availability_pg
+from app.pg_verify import compare as pg_compare
 
 
 # ---------------------------------------------------------------------------
@@ -61,13 +65,21 @@ async def get_provider_configs(supabase, course_id: int) -> Dict[str, str]:
     if cached is not None:
         return cached
 
-    res = await (
-        supabase.table("provider_configs")
-        .select("key", "value")
-        .eq("course_id", course_id)
-        .execute()
-    )
-    cfg = {r["key"]: r["value"] for r in (res.data or [])}
+    if settings.USE_DIRECT_PG:
+        cfg = await get_provider_config_rows_pg(get_pool(), course_id)
+    else:
+        res = await (
+            supabase.table("provider_configs")
+            .select("key", "value")
+            .eq("course_id", course_id)
+            .execute()
+        )
+        cfg = {r["key"]: r["value"] for r in (res.data or [])}
+        if settings.PG_SHADOW_VERIFY:
+            try:
+                pg_compare(f"provider_configs[{course_id}]", cfg, await get_provider_config_rows_pg(get_pool(), course_id))
+            except Exception as e:
+                print(f"[PGVerify] provider_configs shadow call failed for course {course_id}: {e}")
     config_cache.set(course_id, cfg)
     return cfg
 
@@ -258,7 +270,15 @@ async def normalize_and_store(course: Dict, raw_data: List[Dict], date_str: str)
 
     if tee_times:
         payload = [t.to_dict() for t in tee_times]
-        await supabase.table("availability").upsert(payload, on_conflict="course_id, tee_time, holes", returning="minimal").execute()
+        if settings.USE_DIRECT_PG:
+            await upsert_availability_pg(get_pool(), payload)
+        else:
+            await supabase.table("availability").upsert(payload, on_conflict="course_id, tee_time, holes", returning="minimal").execute()
+            if settings.PG_SHADOW_VERIFY:
+                try:
+                    await upsert_availability_pg(get_pool(), payload)
+                except Exception as e:
+                    print(f"[PGVerify] upsert_availability shadow call failed for course {course['id']}: {e}")
         print(f"[WebTrac] Sync complete for {course['name']} on {date_str}. Stored {len(tee_times)} slots.")
     else:
         print(f"[WebTrac] No times found for {course['name']} on {date_str}.")

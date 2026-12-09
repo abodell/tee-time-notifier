@@ -1,6 +1,7 @@
 fastapi
 uvicorn
 supabase
+asyncpg
 requests
 python-dotenv
 stripe

@@ -12,6 +12,9 @@ from app.models.tee_time import TeeTime
 from app.services import config_cache
 from app.services.availability_sync import prune_stale
 from app.services.alert_targets import get_active_alerts_with_courses
+from app.pg import get_pool
+from app.pg_queries import get_provider_config_rows_pg, upsert_availability_pg
+from app.pg_verify import compare as pg_compare
 
 # In-memory JWT cache keyed by ForeUp facility course_id (e.g. "19765").
 # Only used for courses that have use_auth=true in their provider_configs.
@@ -109,14 +112,23 @@ async def get_provider_configs(supabase, course_id: int) -> dict:
     if cached is not None:
         return cached
 
-    res = await (
-        supabase.table("provider_configs")
-        .select("key", "value")
-        .eq("course_id", course_id)
-        .execute()
-    )
+    if settings.USE_DIRECT_PG:
+        raw = await get_provider_config_rows_pg(get_pool(), course_id)
+    else:
+        res = await (
+            supabase.table("provider_configs")
+            .select("key", "value")
+            .eq("course_id", course_id)
+            .execute()
+        )
+        raw = {r['key']: r['value'] for r in res.data or []}
+        if settings.PG_SHADOW_VERIFY:
+            try:
+                pg_compare(f"provider_configs[{course_id}]", raw, await get_provider_config_rows_pg(get_pool(), course_id))
+            except Exception as e:
+                print(f"[PGVerify] provider_configs shadow call failed for course {course_id}: {e}")
 
-    cfg = {r['key']: r['value'] for r in res.data or []}
+    cfg = dict(raw)
 
     for k, v in list(cfg.items()):
         if isinstance(v, str) and (v.startswith("[") or v.startswith("{")):
@@ -177,6 +189,14 @@ async def fetch_foreup_times(course, configs: dict, date_str: str, holes: Union[
 
 async def normalize_and_store(course, raw_data, date_str: str, holes_requested: Union[str, int] = "all"):
     """ Convert ForeUp response to TeeTime objects and sync with Supabase availability """
+    if not isinstance(raw_data, list):
+        # ForeUp's API returns a bare `false` (not a list) for some
+        # course/date combos — e.g. certain premium courses can require
+        # different auth/booking_class params than what's configured.
+        # Treat it as "no times found" instead of crashing every scan cycle.
+        print(f"[ForeUp] Unexpected non-list response for {course.get('name')} on {date_str}: {raw_data!r}")
+        raw_data = []
+
     tee_times: List[TeeTime] = []
     supabase = await create_supabase()
 
@@ -259,7 +279,18 @@ async def normalize_and_store(course, raw_data, date_str: str, holes_requested: 
     # 4. UPSERT fresh data (updates existing, adds new)
     if tee_times:
         payload = [t.to_dict() for t in tee_times]
-        await supabase.table("availability").upsert(payload, on_conflict="course_id, tee_time, holes", returning="minimal").execute()
+        if settings.USE_DIRECT_PG:
+            await upsert_availability_pg(get_pool(), payload)
+        else:
+            await supabase.table("availability").upsert(payload, on_conflict="course_id, tee_time, holes", returning="minimal").execute()
+            if settings.PG_SHADOW_VERIFY:
+                # Upsert with identical values is idempotent, so re-running it
+                # via the pg path writes nothing different — this only
+                # proves the pg SQL doesn't error against real payloads.
+                try:
+                    await upsert_availability_pg(get_pool(), payload)
+                except Exception as e:
+                    print(f"[PGVerify] upsert_availability shadow call failed for course {course['id']}: {e}")
     else:
         print(f"[ForeUp] No times found for {course['name']} on {date_str}.")
     

@@ -14,11 +14,14 @@ from app.routes import auth
 from app.routes import courses
 from app.routes import referrals
 from app.scheduler.scheduler import start_scheduler
+from app.pg import init_pool, close_pool
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    await init_pool()
     await start_scheduler(app)
     yield
+    await close_pool()
 
 app = FastAPI(title = "Tee Time Notify API", version = "0.1.0", lifespan=lifespan)
 app.include_router(alert_routes.router)

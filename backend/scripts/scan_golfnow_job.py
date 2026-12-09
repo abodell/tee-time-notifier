@@ -12,10 +12,18 @@ from dotenv import load_dotenv
 # Add parent directory to path for imports
 sys.path.append(os.path.join(os.path.dirname(__file__), '..'))
 
+from app.config import settings
 from app.db import create_supabase
 from app.services.golfnow_service import _player_rule_to_max
 from app.services import config_cache
 from app.services.availability_sync import prune_stale
+from app.pg import init_pool, close_pool, get_pool
+from app.pg_queries import (
+    fetch_active_golfnow_alerts_with_courses_pg,
+    get_provider_config_rows_pg,
+    upsert_availability_pg,
+)
+from app.pg_verify import compare as pg_compare
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -45,18 +53,29 @@ async def get_active_golfnow_targets(supabase) -> Dict[Tuple[int, str], Dict]:
     Return a map of {(course_id, date_str): course_obj} for every unique
     (GolfNow course, date) pair referenced by an active alert.
     """
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
-    alerts_res = await (
-        supabase.table("alerts")
-        .select("date_from, date_to, courses!alerts_course_id_fkey!inner(id, name, provider, time_zone)")
-        .eq("active", True)
-        .eq("courses.provider", "GolfNow")
-        .gte("date_to", cutoff)
-        .execute()
-    )
+    if settings.USE_DIRECT_PG:
+        alerts_data = await fetch_active_golfnow_alerts_with_courses_pg(get_pool())
+    else:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+        alerts_res = await (
+            supabase.table("alerts")
+            .select("date_from, date_to, courses!alerts_course_id_fkey!inner(id, name, provider, time_zone)")
+            .eq("active", True)
+            .eq("courses.provider", "GolfNow")
+            .gte("date_to", cutoff)
+            .execute()
+        )
+        alerts_data = alerts_res.data or []
+
+        if settings.PG_SHADOW_VERIFY:
+            try:
+                pg_data = await fetch_active_golfnow_alerts_with_courses_pg(get_pool())
+                pg_compare("get_active_golfnow_targets", alerts_data, pg_data)
+            except Exception as e:
+                logger.error(f"[PGVerify] get_active_golfnow_targets shadow call failed: {e}")
 
     targets: Dict[Tuple[int, str], Dict] = {}
-    for alert in (alerts_res.data or []):
+    for alert in alerts_data:
         course = alert.get("courses")
         if not course:
             continue
@@ -77,13 +96,21 @@ async def get_provider_configs(supabase, course_id: int) -> Dict[str, str]:
     if cached is not None:
         return cached
 
-    res = await (
-        supabase.table("provider_configs")
-        .select("key", "value")
-        .eq("course_id", course_id)
-        .execute()
-    )
-    cfg = {r["key"]: r["value"] for r in (res.data or [])}
+    if settings.USE_DIRECT_PG:
+        cfg = await get_provider_config_rows_pg(get_pool(), course_id)
+    else:
+        res = await (
+            supabase.table("provider_configs")
+            .select("key", "value")
+            .eq("course_id", course_id)
+            .execute()
+        )
+        cfg = {r["key"]: r["value"] for r in (res.data or [])}
+        if settings.PG_SHADOW_VERIFY:
+            try:
+                pg_compare(f"provider_configs[{course_id}]", cfg, await get_provider_config_rows_pg(get_pool(), course_id))
+            except Exception as e:
+                logger.error(f"[PGVerify] provider_configs shadow call failed for course {course_id}: {e}")
     config_cache.set(course_id, cfg)
     return cfg
 
@@ -219,11 +246,19 @@ async def normalize_and_store(
     await prune_stale(supabase, course["id"], start_utc, end_utc, scanned_keys)
 
     if upsert_rows:
-        await supabase.table("availability").upsert(
-            upsert_rows,
-            on_conflict="course_id, tee_time, holes",
-            returning="minimal",
-        ).execute()
+        if settings.USE_DIRECT_PG:
+            await upsert_availability_pg(get_pool(), upsert_rows)
+        else:
+            await supabase.table("availability").upsert(
+                upsert_rows,
+                on_conflict="course_id, tee_time, holes",
+                returning="minimal",
+            ).execute()
+            if settings.PG_SHADOW_VERIFY:
+                try:
+                    await upsert_availability_pg(get_pool(), upsert_rows)
+                except Exception as e:
+                    logger.error(f"[PGVerify] upsert_availability shadow call failed for course {course['id']}: {e}")
         logger.info(f"Sync complete for {course['name']} on {date_str}. Found {len(upsert_rows)} times.")
     else:
         logger.info(f"No times found for {course['name']} on {date_str}.")
@@ -251,28 +286,35 @@ async def main():
     start_time = datetime.now()
     logger.info(f"Starting GolfNow GitHub Action scan at {start_time.isoformat()}...")
 
-    supabase = await create_supabase()
-    targets = await get_active_golfnow_targets(supabase)
+    # No FastAPI lifespan in this one-shot script, so the direct-pg pool
+    # needs explicit init/teardown here when USE_DIRECT_PG/PG_SHADOW_VERIFY
+    # is on.
+    await init_pool()
+    try:
+        supabase = await create_supabase()
+        targets = await get_active_golfnow_targets(supabase)
 
-    if not targets:
-        logger.info("No active GolfNow alerts found.")
-        return
+        if not targets:
+            logger.info("No active GolfNow alerts found.")
+            return
 
-    logger.info(f"Found {len(targets)} unique (course, date) pairs to scan.")
+        logger.info(f"Found {len(targets)} unique (course, date) pairs to scan.")
 
-    sem = asyncio.Semaphore(5) # Lower concurrency for safety in GH Actions
-    
-    async with httpx.AsyncClient(verify=True) as client: # Verifying SSL in GH Actions
-        tasks = [
-            process_single_target(supabase, client, course, date_str, sem)
-            for (_, date_str), course in targets.items()
-        ]
-        results = await asyncio.gather(*tasks)
+        sem = asyncio.Semaphore(5) # Lower concurrency for safety in GH Actions
 
-    end_time = datetime.now()
-    duration = (end_time - start_time).total_seconds()
-    success_count = sum(1 for r in results if r)
-    logger.info(f"Scan complete in {duration:.2f}s. Success: {success_count}/{len(targets)}")
+        async with httpx.AsyncClient(verify=True) as client: # Verifying SSL in GH Actions
+            tasks = [
+                process_single_target(supabase, client, course, date_str, sem)
+                for (_, date_str), course in targets.items()
+            ]
+            results = await asyncio.gather(*tasks)
+
+        end_time = datetime.now()
+        duration = (end_time - start_time).total_seconds()
+        success_count = sum(1 for r in results if r)
+        logger.info(f"Scan complete in {duration:.2f}s. Success: {success_count}/{len(targets)}")
+    finally:
+        await close_pool()
 
 if __name__ == "__main__":
     asyncio.run(main())

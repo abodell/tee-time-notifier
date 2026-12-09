@@ -27,6 +27,32 @@ class Settings(BaseSettings):
     # instantly revert to the old behavior without a redeploy.
     SERVER_SIDE_PRUNE: bool = True
 
+    # Session-pooler Postgres connection, as discrete fields rather than a
+    # single DSN string — the DB password can contain characters (!, ?)
+    # that are easy to mis-percent-encode in a URL; asyncpg takes these
+    # directly with no encoding involved. Required when USE_DIRECT_PG or
+    # PG_SHADOW_VERIFY is on. Not the REST/PostgREST URL/key.
+    SUPABASE_DB_HOST: str = "aws-0-us-west-2.pooler.supabase.com"
+    SUPABASE_DB_PORT: int = 5432
+    SUPABASE_DB_USER: str = "postgres.qyelxuobyauwsvcqpwxa"
+    SUPABASE_DB_NAME: str = "postgres"
+    SUPABASE_DB_PASSWORD: str = ""
+
+    # Route the scheduler's own DB traffic (scans + alert engine) through a
+    # direct asyncpg connection instead of supabase-py/REST, so it stops
+    # counting against Supabase's Log Ingestion (edge_logs) quota. Flip to
+    # False to instantly revert to REST without a redeploy. See
+    # app/pg_queries.py and the USE_DIRECT_PG branches next to each migrated
+    # call site.
+    USE_DIRECT_PG: bool = False
+
+    # When True, every migrated call site ALSO runs the asyncpg version of a
+    # read query and diffs it against the REST result, logging any mismatch.
+    # Purely observational — never affects which result is actually used.
+    # Meant to be run in prod with USE_DIRECT_PG=False to prove parity before
+    # flipping USE_DIRECT_PG on.
+    PG_SHADOW_VERIFY: bool = False
+
     class Config:
         env_file = ".env"
         case_sensitive = True
